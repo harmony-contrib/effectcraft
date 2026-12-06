@@ -13,6 +13,19 @@ pub enum FileDialog {
     OpenProject,
     /// A folder.
     Folder,
+    /// A file (several when `many`) a script asks for (`File.openDialog`, #2778): the script's
+    /// filter named `label` with these extensions (none: every file), and `any`: every file
+    /// besides (the filter's `*.*`).
+    /// `prompt` is the dialog's title (empty: the system's) and `start` the file or folder it
+    /// opens at (empty: the system's).
+    Script { label: String, exts: Vec<String>, any: bool, many: bool, prompt: String, start: String },
+    /// A folder a script asks for (`Folder.selectDialog`, `folder.selectDlg`) with its `prompt`
+    /// (the dialog's title) and the folder it starts in (`start`); both empty when not given.
+    ScriptFolder { prompt: String, start: String },
+    /// Where a script wants to save (`File.saveDialog`, `file.saveDlg`): `default` (a file name
+    /// or path) with the script's filter (`label`, `exts`, `any` as in [`FileDialog::Script`]; no
+    /// extensions: the default's extension) and the script's `prompt` as the title.
+    ScriptSave { default: String, prompt: String, label: String, exts: Vec<String>, any: bool },
     /// Where to save `default` (a file name or path) with extension `ext` (empty: no filter);
     /// `project`: the project save dialog, given the file name.
     Save { default: String, ext: String, project: bool },
@@ -26,8 +39,11 @@ impl FileDialog {
     }
 }
 
-/// Called with the paths a [`FileDialog`] picked (empty: cancelled), from any thread.
-pub type DialogDone = Box<dyn FnOnce(Vec<String>) + Send>;
+/// Called with the paths a [`FileDialog`] picked (empty: cancelled), from any thread, or with
+/// why the dialog couldn't open: the status line shows that and the command doesn't run. On
+/// macOS AppKit can fail to make the panel at all (`+[NSOpenPanel openPanel]` returned nil,
+/// #3084); the host catches that and answers with the error instead of taking the app down.
+pub type DialogDone = Box<dyn FnOnce(Result<Vec<String>, String>) + Send>;
 
 /// Host hooks provided by the native app (file pickers etc.).
 #[derive(Default)]
@@ -60,7 +76,14 @@ pub struct Hooks {
     /// leaves the window unresponsive: on macOS a nested modal event loop there aborted the app on
     /// a drag over the window (#511), and on Linux a blocking desktop-portal dialog never pumps
     /// events, so the compositor marks the window as not responding (#1275).
-    pub file_dialog_async: Option<Box<dyn Fn(FileDialog, DialogDone)>>,
+    pub file_dialog_async: Option<Box<dyn Fn(crate::FileDialog, crate::DialogDone)>>,
+    /// OpenHarmony hosts can opt into script dialog options and report picker errors directly.
+    #[cfg(target_env = "ohos")]
+    pub file_dialog_async_with_options: Option<Box<dyn Fn(FileDialog, DialogDone)>>,
+    /// Shows a [`FileDialog`] and blocks until it closes: the picked paths (empty: cancelled).
+    /// Scripts' file dialogs use it where [`Hooks::file_dialog_async`] isn't set (Windows); without
+    /// it they fall back to the pickers above.
+    pub pick_file_dialog: Option<Box<dyn Fn(FileDialog) -> Vec<String>>>,
     /// Tells the user the graphics device was lost and the window is closing, once. `saved` is
     /// the auto-save of unsaved changes (`None`: nothing was unsaved), its path or why it failed.
     pub device_lost: Option<Box<dyn Fn(Option<Result<String, String>>)>>,
@@ -71,6 +94,11 @@ pub struct Hooks {
 }
 
 impl Hooks {
+    #[cfg(not(target_env = "ohos"))]
+    pub(crate) fn async_dialog(&self) -> Option<&dyn Fn(FileDialog, DialogDone)> {
+        self.file_dialog_async.as_deref()
+    }
+
     /// The host's save dialog for `default` (a file name or path), offering its extension: the
     /// project dialog for project files, else [`Hooks::pick_save_file`]. The project dialog is
     /// the fallback for hosts without that (the web, whose dialog only names the file): on macOS

@@ -123,7 +123,7 @@ pub fn start(ability: OpenHarmonyApp) -> Result<(), String> {
             let file_app = ability.clone();
             let file_grants = Arc::clone(&grants);
             let file_ctx = cc.egui_ctx.clone();
-            app.hooks.file_dialog_async =
+            app.hooks.file_dialog_async_with_options =
                 Some(Box::new(move |request, done| files::dialog(file_app.clone(), Arc::clone(&file_grants), file_ctx.clone(), request, done)));
             app.hooks.clipboard_text = Some(clipboard::text_service(ability.clone()));
             app.hooks.system_theme = Some(Box::new(move |_| match ability.config().color_mode {
@@ -134,14 +134,28 @@ pub fn start(ability: OpenHarmonyApp) -> Result<(), String> {
             // cpal 0.16 does not implement OHOS. The audio hooks stay unset, so preview
             // remains usable without trying to initialize a Linux/ALSA device.
             #[cfg(feature = "ohos-control")]
-            {
-                let rx = crate::control_server::start(7878, cc.egui_ctx.clone());
-                app = app.with_control(rx);
+            let control_token = {
+                let listener = crate::control_server::bind(7878).ok_or("Could not bind the OpenHarmony control port 7878")?;
+                let auth = effectcraft_automation::control_token::app(effectcraft_host::config_dir, true);
+                let token = effectcraft_automation::control_token::launch_token(&auth)?;
+                let path = directory.join("control/7878.token");
+                auth.write_token_file(&path, &token).map_err(|error| format!("Cannot write control token: {error}"))?;
+                let guard = craft_control::auth::TokenFile(path, token.clone());
                 effectcraft_engine::config::atomic_write(&directory.join("control.json"), br#"{"port":7878}"#)
                     .map_err(|error| format!("Cannot write control endpoint: {error}"))?;
-            }
+                app = app.with_control(crate::control_server::start(listener, cc.egui_ctx.clone(), token));
+                guard
+            };
             log::info!("EffectCraft OpenHarmony workbench ready");
-            Ok(Box::new(Host { app, events, grants, ready: Some(ready), startup_error: None }))
+            Ok(Box::new(Host {
+                app,
+                events,
+                grants,
+                ready: Some(ready),
+                startup_error: None,
+                #[cfg(feature = "ohos-control")]
+                _control_token: control_token,
+            }))
         }),
     )
     .map_err(|error| error.to_string())
@@ -153,6 +167,8 @@ struct Host {
     grants: Arc<files::Grants>,
     ready: Option<mpsc::Receiver<Result<(), String>>>,
     startup_error: Option<String>,
+    #[cfg(feature = "ohos-control")]
+    _control_token: craft_control::auth::TokenFile,
 }
 
 impl Host {
@@ -194,9 +210,6 @@ impl eframe::App for Host {
                 }
             });
         } else {
-            if let Some(error) = ui.ctx().data_mut(|data| data.remove_temp::<String>(egui::Id::unique("effectcraft-ohos-file-error"))) {
-                self.app.ui.status = error;
-            }
             self.app.ui(ui, frame);
         }
     }

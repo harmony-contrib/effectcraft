@@ -3,7 +3,7 @@
 //! Atomic writes require a grant to the containing folder, rather than just the file.
 
 use effectcraft_engine::config::{ConfigStore, DirConfig, atomic_write};
-use effectcraft_ui_egui::{DialogDone, FileDialog};
+use effectcraft_ui_egui::{FileDialogCallback, FileDialogRequest as FileDialog};
 use openharmony_ability::OpenHarmonyApp;
 use std::{
     collections::BTreeMap,
@@ -137,17 +137,9 @@ impl Grants {
     }
 }
 
-pub fn dialog(ability: OpenHarmonyApp, grants: Arc<Grants>, ctx: egui::Context, request: FileDialog, done: DialogDone) {
+pub fn dialog(ability: OpenHarmonyApp, grants: Arc<Grants>, ctx: egui::Context, request: FileDialog, done: FileDialogCallback) {
     task::spawn(async move {
-        let result = show_dialog(&ability, &grants, request).await;
-        match result {
-            Ok(paths) => done(paths),
-            Err(error) => {
-                log::error!("EffectCraft file dialog failed: {error}");
-                ctx.data_mut(|data| data.insert_temp(egui::Id::unique("effectcraft-ohos-file-error"), error));
-                done(Vec::new());
-            }
-        }
+        done(show_dialog(&ability, &grants, request).await);
         ctx.request_repaint();
     });
 }
@@ -160,15 +152,23 @@ async fn show_dialog(app: &OpenHarmonyApp, grants: &Grants, request: FileDialog)
             (FileDialogOptions::new("open-file").filters(vec![filter("EffectCraft Project", vec!["ecproj".into(), "ecprojx".into()])]), false, false)
         }
         FileDialog::Folder => (FileDialogOptions::new("open-folder"), false, true),
+        FileDialog::Script { label, exts, any, many, start, .. } => {
+            let options = FileDialogOptions::new("open-file").allow_many(many);
+            (with_start(options.filters(script_filters(label, exts, any)), &start), false, false)
+        }
+        FileDialog::ScriptFolder { start, .. } => (with_start(FileDialogOptions::new("open-folder"), &start), false, true),
+        FileDialog::ScriptSave { default, label, mut exts, any, .. } => {
+            if exts.is_empty()
+                && let Some(ext) = Path::new(&default).extension()
+            {
+                exts.push(ext.to_string_lossy().into_owned());
+            }
+            (save_options(&default).filters(script_filters(label, exts, any)), true, false)
+        }
         FileDialog::Save { default, ext, project } => {
-            let path = Path::new(&default);
-            let suggested = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled.ecproj".into());
-            let mut options = FileDialogOptions::new("save-file").suggested_name(suggested);
+            let mut options = save_options(&default);
             if !ext.is_empty() {
                 options = options.filters(vec![filter(if project { "EffectCraft Project" } else { "Export" }, vec![ext])]);
-            }
-            if let Some(uri) = path.parent().and_then(file_uri) {
-                options = options.default_location(uri);
             }
             (options, true, false)
         }
@@ -185,6 +185,33 @@ async fn show_dialog(app: &OpenHarmonyApp, grants: &Grants, request: FileDialog)
         grants.persist(&response.files, folder)?
     };
     Ok(paths.into_iter().map(|path| path.to_string_lossy().into_owned()).collect())
+}
+
+// The native picker supports filters and a starting location, but has no custom title.
+fn script_filters(label: String, extensions: Vec<String>, any: bool) -> Vec<FileDialogFilter> {
+    if extensions.is_empty() {
+        return Vec::new();
+    }
+    let label = if label.is_empty() { "Files".to_owned() } else { label };
+    let mut filters = vec![FileDialogFilter::new().name(label).pattern(extensions.join(";"))];
+    if any {
+        filters.push(FileDialogFilter::new().name("All Files").pattern("*"));
+    }
+    filters
+}
+
+fn with_start(mut options: FileDialogOptions, start: &str) -> FileDialogOptions {
+    let path = Path::new(start);
+    let directory = if path.is_dir() { Some(path) } else { path.parent() };
+    if let Some(uri) = directory.filter(|path| path.is_dir()).and_then(file_uri) {
+        options = options.default_location(uri);
+    }
+    options
+}
+
+fn save_options(default: &str) -> FileDialogOptions {
+    let name = Path::new(default).file_name().map(|name| name.to_string_lossy()).unwrap_or_else(|| "Untitled.ecproj".into());
+    with_start(FileDialogOptions::new("save-file").suggested_name(name), default)
 }
 
 /// Engine writes keep atomic replacement and report the remedy for an expired/read-only grant.

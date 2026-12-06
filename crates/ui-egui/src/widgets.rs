@@ -63,8 +63,23 @@ pub struct HotSpec<'a> {
 
 /// "Hot text": a blue number you drag horizontally to scrub, click to type. Tab / Shift+Tab
 /// while typing commits and types in the panel's next / previous one, as in After Effects.
+/// Typed text may be arithmetic, `960/2` or `*2` for twice the value ([`crate::num_math`]).
 /// Returns (response, Some(new value) when changed, drag finished).
 pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64, spec: &HotSpec, t: &Tokens) -> (Rect, Option<f64>, bool) {
+    let (rect, out, done, _) = hot_number_step_at(ui, rect_min, id, value, spec, t);
+    (rect, out, done)
+}
+
+/// [`hot_number_at`], also returning the typed step (`*2`, `+50`) the new value came from, so
+/// that other selected layers can take the same step from their own value (#3195).
+pub fn hot_number_step_at(
+    ui: &mut Ui,
+    rect_min: egui::Pos2,
+    id: egui::Id,
+    value: f64,
+    spec: &HotSpec,
+    t: &Tokens,
+) -> (Rect, Option<f64>, bool, Option<crate::num_math::Step>) {
     let HotSpec { speed, range, decimals, suffix } = *spec;
     let editing_id = id.with("editing");
     let mut editing: Option<String> = ui.data(|d| d.get_temp(editing_id));
@@ -87,14 +102,18 @@ pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64
                 .lock_focus(true),
         );
         let tab = r.has_focus().then(|| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab).then_some(i.modifiers.shift))).flatten();
-        let mut out = None;
+        let (mut out, mut step) = (None, None);
         if r.lost_focus() || tab.is_some() {
-            let txt = buf.trim().trim_end_matches(suffix).trim().replace(',', ".");
+            // Typed arithmetic reads too (`960/2`), a leading `*`, `/` or `+` applied to the value
+            // shown (#3195).
             if !ui.input(|i| i.key_pressed(egui::Key::Escape))
-                && let Ok(v) = txt.parse::<f64>()
-                && v.is_finite()
+                && let Some(typed) = crate::num_math::read(buf.trim().trim_end_matches(suffix), true)
             {
-                out = Some(v.clamp(range.0, range.1));
+                let v = match typed {
+                    crate::num_math::Typed::Value(v) => Some(v),
+                    crate::num_math::Typed::Step(s) => s.apply(value).inspect(|_| step = Some(s)),
+                };
+                out = v.map(|v| v.clamp(range.0, range.1));
             }
             ui.data_mut(|d| d.remove::<String>(editing_id));
             if let Some(back) = tab {
@@ -106,7 +125,7 @@ pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64
             keep_focus(ui.ctx(), &r, &buf);
             ui.data_mut(|d| d.insert_temp(editing_id, buf));
         }
-        return (er, out, out.is_some());
+        return (er, out, out.is_some(), step);
     }
     let resp = ui.interact(rect, id, Sense::click_and_drag());
     crate::pointer_wrap::track(&resp);
@@ -140,7 +159,21 @@ pub fn hot_number_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: f64
     if resp.clicked() {
         ui.data_mut(|d| d.insert_temp(editing_id, format!("{value:.decimals$}")));
     }
-    (rect, out, resp.drag_stopped())
+    (rect, out, resp.drag_stopped(), None)
+}
+
+/// Mark a queued `prop.set` (with `selected`) as the typed `step` it came from, so every other
+/// selected layer takes that step from its own value rather than the edited layer's result
+/// (#3195): `+n` adds `n` to each (`addend`; not the edited layer's change, which its range may
+/// have clamped), `*n` and `/n` multiply each by the same `factor`.
+pub fn mark_step(action: Option<&mut (String, serde_json::Value)>, step: Option<crate::num_math::Step>) {
+    let (Some((_, a)), Some(step)) = (action, step) else { return };
+    match (step, step.factor()) {
+        (crate::num_math::Step::Add(n), _) => a["addend"] = serde_json::json!(n),
+        (_, Some(k)) => a["factor"] = serde_json::json!(k),
+        // (A factor too large to send: the other layers take the typed result.)
+        (_, None) => {}
+    }
 }
 
 /// Ctrl+Alt (Cmd+Opt on macOS) held while scrubbing hot text: After Effects' Proportional
@@ -162,10 +195,19 @@ pub fn slider_scrub_speed(ui: &ParamUi) -> f64 {
 
 /// [`hot_number_at`] for a whole number (an angle's revolutions): a drag steps it once every
 /// `1 / speed` pixels however slowly the pointer moves (the fractions add up between frames),
-/// and a typed value is truncated. Returns (rect, Some(new value) when changed, drag finished).
+/// and a typed value is rounded (`5/2` is 3). Returns (rect, Some(new value) when changed, drag
+/// finished).
 pub fn hot_int_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: i64, speed: f64, suffix: &str, t: &Tokens) -> (Rect, Option<i64>, bool) {
     let (rect, nv, done) = hot_number_at(ui, rect_min, id, value as f64, &HotSpec { speed, range: (-1e6, 1e6), decimals: 0, suffix }, t);
     let acc_id = id.with("acc");
+    if let Some(n) = nv
+        && !ui.ctx().is_being_dragged(id)
+    {
+        // Typed (a drag changes the value only while it is dragged). (Within ±1e6: the cast is exact.)
+        ui.data_mut(|d| d.remove::<f64>(acc_id));
+        let typed = n.round() as i64;
+        return (rect, (typed != value).then_some(typed), done);
+    }
     let acc = ui.data(|d| d.get_temp::<f64>(acc_id)).unwrap_or(0.0) + nv.map_or(0.0, |n| n - value as f64);
     // (Ten 0.1 steps add up to just under 1.)
     let step = (acc + acc.signum() * 1e-9).trunc();
@@ -177,8 +219,11 @@ pub fn hot_int_at(ui: &mut Ui, rect_min: egui::Pos2, id: egui::Id, value: i64, s
     (rect, (step != 0.0).then(|| value.saturating_add(step as i64)), done)
 }
 
-/// Standard numeric editors use the same continuous native scrubbing as hot text.
+/// Standard numeric editors use the same continuous native scrubbing as hot text, and read typed
+/// arithmetic (`960/2`) too. They read their text on every keystroke, so a leading `*` or `/`
+/// (relative to the value) is left to hot text, where it would otherwise compound (#3195).
 pub fn drag_value(value: egui::DragValue<'_>) -> impl egui::Widget {
+    let value = value.custom_parser(|text| crate::num_math::calc(text, None));
     move |ui: &mut Ui| {
         let response = ui.add(value);
         crate::pointer_wrap::track(&response);
@@ -472,10 +517,13 @@ fn pointer_steps(ui: &Ui) -> Vec<(Step, egui::Pos2)> {
 fn drag_toggle(ui: &Ui, response: &Response, value: Option<bool>) -> Option<bool> {
     let (pressed, down, released) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released()));
     let frame = ui.ctx().cumulative_frame_nr();
-    // clicked() reads Context input; do not call it while Context data is locked.
-    let clicked = response.clicked();
     // Whether the pointer at `pos` is over this checkbox itself (not a window above it).
     let over = |pos: egui::Pos2| response.rect.contains(pos) && ui.clip_rect().contains(pos) && ui.ctx().layer_id_at(pos) == Some(response.layer_id);
+    // A click by keyboard or accessibility, or by the pointer on the checkbox's hit area itself:
+    // egui also gives a widget clicks up to its interaction radius outside its rectangle, which
+    // would make the space just past a label toggle it. Read before the Context data lock below.
+    let clicked = response.flags.contains(egui::response::Flags::FAKE_PRIMARY_CLICKED)
+        || (response.clicked_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| response.rect.contains(p)));
     // Resolved before the data lock below: layer_id_at reads the Context.
     let steps: Vec<(Step, bool)> = pointer_steps(ui).into_iter().map(|(step, pos)| (step, over(pos))).collect();
     ui.data_mut(|data| {
@@ -587,9 +635,55 @@ pub fn labelled_checkbox(ui: &mut Ui, value: &mut bool, text: impl Into<egui::Wi
 }
 
 /// Checkbox in the AE look (small square). `changed()` requests a toggle, including
-/// keyboard activation and entry during a drag begun on another checkbox.
+/// keyboard activation and entry during a drag begun on another checkbox. A checkbox with a
+/// label beside it uses [`checkbox_labelled`], so the label toggles it too.
 pub fn checkbox(ui: &mut Ui, rect: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
-    let mut resp = ui.interact(rect, id, Sense::click());
+    checkbox_hit(ui, rect, rect, on, t, id)
+}
+
+/// A [`checkbox`] in `rect` whose label, painted at `label` (the rectangle `Painter::text`
+/// returned), toggles it as well, as clicking a checkbox's name does in After Effects. The hit
+/// area runs from the box to the end of the label text, not past it; the label is not
+/// highlighted on hover. A drag across several checkboxes also takes in the ones whose label
+/// it crosses. The response's rectangle is that hit area.
+pub fn checkbox_labelled(ui: &mut Ui, rect: Rect, label: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
+    checkbox_labelled_within(ui, rect, label, f32::INFINITY, on, t, id)
+}
+
+/// A [`checkbox_labelled`] whose hit area stops at `right`, the x where the next widget in the
+/// row begins. A translation wider than the English label then cannot reach over that widget and
+/// take its clicks; paint the label with [`label_painter`] so it does not draw over it either.
+pub fn checkbox_labelled_within(ui: &mut Ui, rect: Rect, label: Rect, right: f32, on: bool, t: &Tokens, id: egui::Id) -> Response {
+    let mut hit = if label.is_positive() { rect.union(label) } else { rect };
+    hit.max.x = hit.max.x.min(right).max(rect.max.x);
+    checkbox_hit(ui, rect, hit, on, t, id)
+}
+
+/// Where the label of the `index`th checkbox in a row of columns ends, so that it stays out of
+/// the next column: `width` past `left` for the first, and unbounded for the last.
+pub fn column_right(index: usize, left: f32, width: f32) -> f32 {
+    if index == 0 { left + width } else { f32::INFINITY }
+}
+
+/// `p` clipped at `right`: the painter for a checkbox label that must stay out of the next
+/// widget's cell (see [`checkbox_labelled_within`]).
+pub fn label_painter(p: &egui::Painter, right: f32) -> egui::Painter {
+    let mut clip = p.clip_rect();
+    clip.max.x = clip.max.x.min(right);
+    p.with_clip_rect(clip)
+}
+
+/// Tell assistive technology what the checkbox behind `resp` is: a check box called `name`,
+/// checked when `on`, disabled when the response is. Call it after the checkbox with the name
+/// its label shows, so a screen reader speaks the same text the user clicks.
+pub fn checkbox_semantics(resp: &Response, name: &str, on: bool) {
+    let enabled = resp.enabled();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, name));
+}
+
+/// The box drawn in `rect`, sensing clicks and drags in `hit`.
+fn checkbox_hit(ui: &mut Ui, rect: Rect, hit: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
+    let mut resp = ui.interact(hit, id, Sense::click());
     let next = drag_toggle(ui, &resp, Some(on));
     if next.is_some() {
         resp.mark_changed();
@@ -1354,6 +1448,7 @@ mod tests {
     #[test]
     fn inline_editors_select_all_only_as_they_open() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let mut text = String::from("Comp 1");
         let mut id = egui::Id::NULL;
         let frame = |ctx: &egui::Context, text: &mut String, id: &mut egui::Id| {
@@ -1393,6 +1488,7 @@ mod tests {
     #[test]
     fn field_text_is_vertically_centred() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let t = Tokens::for_kind(Default::default());
         for h in [22.0, 26.0, 30.0] {
             let field = Rect::from_min_size(pos2(20.0, 40.0), vec2(220.0, h));

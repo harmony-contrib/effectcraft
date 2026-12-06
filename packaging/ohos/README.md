@@ -11,7 +11,7 @@ exception permits the registration macro's FFI expansion; the application host i
 
 ## Build
 
-The stable Rust toolchain needs the `aarch64-unknown-linux-ohos` target. DevEco
+Use Cargo 1.99 or newer with the `aarch64-unknown-linux-ohos` Rust target. DevEco
 Studio supplies the native SDK, Node, OHPM, Java and Hvigor. Like the reference
 apps, the HAP build uses the ArkTS bridge packages from `../openharmony-ability`;
 set `OPENHARMONY_ABILITY_DIR` to use another checkout.
@@ -51,8 +51,9 @@ the current cpal dependency has no OpenHarmony backend.
 
 `ohos-control` is opt-in and forwards through the Ability crate to the host. It
 starts the existing localhost JSON-lines control server on port 7878 and writes
-`{"port":7878}` to `control.json` in the preferences directory. Ordinary builds
-do not start that server. Device validation is a separate task.
+`{"port":7878}` to `control.json` in the preferences directory. Clients authenticate with
+the per-launch token in `control/7878.token` using the
+[control protocol](../../docs/control-protocol.md#authentication). Device validation is a separate task.
 
 ## Separately branded hosts
 
@@ -65,4 +66,11 @@ The PNG is cached separately for each host-provided byte slice.
 
 Forks must also set `default-features = false` on the frontend dependency to exclude the
 `upstream-branding` feature and its ArtCraft trademark artwork from their binaries.
-The default feature remains enabled for upstream desktop, web and OHOS applications.
+This also disables the `desktop` feature, which enables the eframe clipboard and the
+desktop updater. The Ability can supply its clipboard through `Hooks::clipboard_text`.
+
+Existing Ability hosts can continue to use `Hooks::file_dialog_async` with `FileDialog`
+and `DialogDone`. Hosts that need script filters, starting paths, or picker error reporting
+can set `Hooks::file_dialog_async_with_options` with `FileDialogRequest` and
+`FileDialogCallback`. Return `Ok(paths)` for a selection, `Ok(Vec::new())` for cancellation,
+or `Err(message)` for a picker error.
