@@ -1,5 +1,115 @@
 use super::*;
 
+/// Keyframe commands take their comp from the active one, so the locked comp has to be made
+/// active while they run: a key selected and deleted on the Timeline must be the shown comp's.
+#[test]
+fn timeline_key_edits_target_the_shown_comp_not_the_active_one() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "Locked", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let locked = s.active_comp_id().unwrap();
+    let shown_layer = s.execute("layer.newSolid", json!({"name": "Shown", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.addKey", json!({"layer": shown_layer, "path": "transform/opacity", "time": 0.0, "value": 40.0})).unwrap();
+    s.execute("comp.new", json!({"name": "Active", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let active = s.active_comp_id().unwrap();
+    let active_layer = s.execute("layer.newSolid", json!({"name": "Active Layer", "color": "#e04020"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.addKey", json!({"layer": active_layer, "path": "transform/opacity", "time": 0.0, "value": 70.0})).unwrap();
+    let mut app = EffectcraftApp::new(s);
+    let keys = |app: &EffectcraftApp, c: ItemId, l: u64| {
+        app.session.project.comp(c).unwrap().layer(LayerId(l)).unwrap().props.prop("transform/opacity").unwrap().keys.len()
+    };
+    let uid = app.session.project.comp(locked).unwrap().layer(LayerId(shown_layer)).unwrap().props.prop("transform/opacity").unwrap().uid;
+    let actions =
+        vec![("keys.select".to_string(), json!({"keys": [{"layer": shown_layer, "prop": uid, "time": 0.0}]})), ("keys.delete".to_string(), json!({}))];
+    apply_actions(&mut app, &egui::Context::default(), actions, locked);
+    assert!(app.ui.status.is_empty(), "the edit reported {}", app.ui.status);
+    assert_eq!(keys(&app, locked, shown_layer), 0, "the shown comp's key was not deleted");
+    assert_eq!(keys(&app, active, active_layer), 1, "the active comp's key was deleted instead");
+}
+
+/// A shortcut in a focused Timeline locked to another comp runs on the comp it shows
+/// ([`crate::menus::invoke::invoke_shown`]), as Delete does, and the active comp's selection and
+/// comp stay as they were.
+#[test]
+fn shortcuts_on_a_locked_timeline_edit_the_shown_comp() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "Locked", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let locked = s.active_comp_id().unwrap();
+    let shown_layer = s.execute("layer.newSolid", json!({"name": "Shown", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.addKey", json!({"layer": shown_layer, "path": "transform/opacity", "time": 0.0, "value": 40.0})).unwrap();
+    let shown_uid = s.project.comp(locked).unwrap().layer(LayerId(shown_layer)).unwrap().props.prop("transform/opacity").unwrap().uid;
+    s.execute("keys.select", json!({"keys": [{"layer": shown_layer, "prop": shown_uid, "time": 0.0}]})).unwrap();
+    s.execute("comp.new", json!({"name": "Active", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let active = s.active_comp_id().unwrap();
+    let active_layer = s.execute("layer.newSolid", json!({"name": "Active Layer", "color": "#e04020"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.addKey", json!({"layer": active_layer, "path": "transform/opacity", "time": 0.0, "value": 70.0})).unwrap();
+    let active_uid = s.project.comp(active).unwrap().layer(LayerId(active_layer)).unwrap().props.prop("transform/opacity").unwrap().uid;
+    s.execute("keys.select", json!({"keys": [{"layer": active_layer, "prop": active_uid, "time": 0.0}]})).unwrap();
+    let mut app = EffectcraftApp::new(s);
+    let keys = |app: &EffectcraftApp, c: ItemId, l: u64| {
+        app.session.project.comp(c).unwrap().layer(LayerId(l)).unwrap().props.prop("transform/opacity").unwrap().keys.len()
+    };
+    crate::menus::invoke_shown(&mut app, &egui::Context::default(), "edit.clear", json!({}), Some(locked)).unwrap();
+    assert_eq!(keys(&app, locked, shown_layer), 0, "the shown comp's key was not deleted");
+    assert_eq!(keys(&app, active, active_layer), 1, "the active comp's key was deleted instead");
+    assert_eq!(app.session.active_comp_id(), Some(active), "the active comp is selected again");
+    assert_eq!(app.session.state.selected_keys.len(), 1, "the active comp's selection is back");
+}
+
+/// The Timeline shows the comp it is locked to while another is active (#109), so its edits must
+/// name that comp: otherwise a layer id would resolve in the active comp, or fail there.
+#[test]
+fn timeline_edits_target_the_shown_comp_not_the_active_one() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "Locked", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let locked = s.active_comp_id().unwrap();
+    let shown_layer = s.execute("layer.newSolid", json!({"name": "Shown", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "Active", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let active = s.active_comp_id().unwrap();
+    let active_layer = s.execute("layer.newSolid", json!({"name": "Active Layer", "color": "#e04020"})).unwrap()["layer"].as_u64().unwrap();
+    assert_ne!(locked, active);
+    let mut app = EffectcraftApp::new(s);
+    let opacity = |app: &EffectcraftApp, c: ItemId, l: u64| {
+        app.session.project.comp(c).unwrap().layer(LayerId(l)).unwrap().props.prop("transform/opacity").unwrap().value.clone()
+    };
+    // An edit the rows collected, as apply_actions gets it: no `comp`, the shown comp passed.
+    let edit = vec![("prop.set".to_string(), json!({"layer": shown_layer, "path": "transform/opacity", "value": 42.0}))];
+    apply_actions(&mut app, &egui::Context::default(), edit, locked);
+    assert!(app.ui.status.is_empty(), "the edit reported {}", app.ui.status);
+    match opacity(&app, locked, shown_layer) {
+        Value::Scalar(v) => assert!((v - 42.0).abs() < 1e-9, "the shown comp's layer was not edited: {v}"),
+        other => panic!("opacity is not a scalar: {other:?}"),
+    }
+    match opacity(&app, active, active_layer) {
+        Value::Scalar(v) => assert!((v - 100.0).abs() < 1e-9, "the edit landed in the active comp: {v}"),
+        other => panic!("opacity is not a scalar: {other:?}"),
+    }
+}
+
+/// A frame with no action, or only the undo-merge end marker, must not make the shown comp
+/// active even for an instant: `activate_comp` ends the text edit session and clears the current
+/// track, so switching for an empty frame would break typing and IME in the viewer every frame
+/// while the Timeline shows a comp that is not active (#109).
+#[test]
+fn an_empty_action_frame_keeps_the_active_comps_edit_and_track() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "Shown", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let shown = s.active_comp_id().unwrap();
+    s.execute("comp.new", json!({"name": "Active", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let active = s.active_comp_id().unwrap();
+    assert_ne!(shown, active);
+    let mut app = EffectcraftApp::new(s);
+    app.session.state.text_edit = Some(effectcraft_engine::commands::text_edit::TextEdit::default());
+    app.session.state.current_track = Some((LayerId(3), 7));
+    let edit = app.session.state.text_edit.clone();
+    let track = app.session.state.current_track;
+    for actions in [vec![], vec![("__endMerge".to_string(), json!({}))]] {
+        apply_actions(&mut app, &egui::Context::default(), actions, shown);
+        assert_eq!(app.session.active_comp_id(), Some(active), "the active comp changed");
+        assert_eq!(app.session.state.text_edit, edit, "the text edit session was ended");
+        assert_eq!(app.session.state.current_track, track, "the current track was cleared");
+    }
+}
+
 /// Alt/Option-drag takes the same Project items `layer.replaceSource` does: compositions,
 /// footage and solids, never folders, data files or 3D models.
 #[test]
@@ -1171,9 +1281,72 @@ fn shape_header_drop_keeps_resolved_same_parent_index_and_suppresses_noop() {
             assert_eq!(actions[0].1["index"], json!(3));
             assert_eq!(actions[0].1.get("parent"), (!same_parent).then_some(json!(nested)).as_ref());
         }
-        apply_actions(&mut app, &ctx, actions);
+        let shown = app.session.active_comp_id().unwrap();
+        apply_actions(&mut app, &ctx, actions, shown);
         let moved = app.session.active_comp().unwrap().layer(layer).unwrap();
         assert_eq!(moved.props.parent_of(moving).unwrap().uid, nested);
         assert_eq!(moved.props.find_group(nested).unwrap().children.iter().map(Node::uid).collect::<Vec<_>>(), vec![path_uid, stroke_uid, moving]);
     }
+}
+
+/// #109: the Timeline's lock belongs to the project it was made in. New or Open reuses comp ids,
+/// so the epoch drops the lock and the panel follows the active comp again; the same project
+/// keeps it.
+#[test]
+fn timeline_lock_is_dropped_after_the_project_is_replaced() {
+    let mut app = crate::EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "C", "width": 10, "height": 10, "duration": 1})).unwrap();
+    app.ui.timeline_lock = app.session.active_comp_id();
+    app.ui.timeline_lock_epoch = app.session.script_ui.project_epoch;
+    assert!(app.ui.timeline_lock.is_some(), "locked to the active comp");
+    scope_lock(&mut app);
+    assert!(app.ui.timeline_lock.is_some(), "the same project keeps the lock");
+    app.session.script_ui.project_epoch += 1;
+    scope_lock(&mut app);
+    assert!(app.ui.timeline_lock.is_none(), "a replaced project drops the lock");
+}
+
+/// #109: the rows and keys the Timeline draws are selected by the shown comp's own selection, not
+/// the active comp's: a layer selected in the locked comp shows selected while another comp is
+/// active.
+#[test]
+fn the_timeline_shows_the_shown_comps_selection() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "Locked", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let locked = s.active_comp_id().unwrap();
+    let shown_layer = s.execute("layer.newSolid", json!({"name": "Shown", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [shown_layer]})).unwrap();
+    s.execute("comp.new", json!({"name": "Active", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let active_layer = s.execute("layer.newSolid", json!({"name": "Active Layer", "color": "#e04020"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [active_layer]})).unwrap();
+    let mut app = EffectcraftApp::new(s);
+    app.ui.timeline_lock = Some(locked);
+    let sel = shown_selection(&app);
+    assert!(sel.layers.contains(&LayerId(shown_layer)), "the shown comp's layer is not selected: {:?}", sel.layers);
+    assert!(!sel.layers.contains(&LayerId(active_layer)), "the active comp's selection leaked in: {:?}", sel.layers);
+    // Unlocked, the Timeline follows the active comp and its live selection.
+    app.ui.timeline_lock = None;
+    let sel = shown_selection(&app);
+    assert!(sel.layers.contains(&LayerId(active_layer)), "the active comp's layer is not selected: {:?}", sel.layers);
+}
+
+/// #109: closing the comp the Timeline is locked to drops the lock (and its tab's lock icon), so
+/// the Timeline shows and edits the active comp instead of a comp that is no longer open.
+#[test]
+fn closing_the_locked_comp_drops_the_lock() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "Locked", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let locked = s.active_comp_id().unwrap();
+    s.execute("comp.new", json!({"name": "Active", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let active = s.active_comp_id().unwrap();
+    let mut app = EffectcraftApp::new(s);
+    app.ui.timeline_lock = Some(locked);
+    app.ui.timeline_lock_epoch = app.session.script_ui.project_epoch;
+    app.ui.locked_tabs.insert(crate::dock::PanelKind::Timeline.id());
+    app.session.execute("comp.close", json!({"comp": locked})).unwrap();
+    assert!(!app.session.state.open_comps.contains(&locked), "the comp is closed");
+    sync_lock(&mut app);
+    assert!(app.ui.timeline_lock.is_none(), "a closed comp keeps no lock");
+    assert!(!app.ui.locked_tabs.contains(&crate::dock::PanelKind::Timeline.id()), "the tab still shows a lock");
+    assert_eq!(shown_comp_id(&app), Some(active), "the Timeline follows the active comp again");
 }
