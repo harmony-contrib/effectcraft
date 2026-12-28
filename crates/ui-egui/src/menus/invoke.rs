@@ -68,7 +68,7 @@ fn reveal_time_remap(app: &mut EffectcraftApp, params: &Value) {
         Some(a) => a.iter().filter_map(Value::as_u64).collect(),
         None => app.session.state.selected_layers.iter().map(|l| l.0).collect(),
     };
-    let Some(comp) = app.session.active_comp() else { return };
+    let Some(comp) = crate::panels::timeline::shown_comp_id(app).and_then(|c| app.session.project.comp(c)) else { return };
     let layers: Vec<u64> = comp.layers.iter().filter(|l| asked.contains(&l.id.0) && l.props.get("timeRemap").is_some()).map(|l| l.id.0).collect();
     if !layers.is_empty() {
         app.ui.timeline.apply_reveal(&layers, vec!["timeRemap".into()]);
@@ -80,7 +80,7 @@ fn reveal_time_remap(app: &mut EffectcraftApp, params: &Value) {
 /// open, else alone like P.
 fn reveal_keyed(app: &mut EffectcraftApp, keyed: &Value, kind: &str) {
     let layers: std::collections::BTreeSet<u64> = keyed.as_array().into_iter().flatten().filter_map(|k| k.get("layer").and_then(Value::as_u64)).collect();
-    let Some(comp) = app.session.active_comp() else { return };
+    let Some(comp) = crate::panels::timeline::shown_comp_id(app).and_then(|c| app.session.project.comp(c)) else { return };
     let tl = &mut app.ui.timeline;
     for id in layers {
         let shown = tl.layer_reveal.get(&id).filter(|k| !k.is_empty()).cloned();
@@ -107,7 +107,10 @@ fn reveal_keyed(app: &mut EffectcraftApp, keyed: &Value, kind: &str) {
 /// The layers a reveal shortcut acts on: the selected ones, else every layer of the active comp.
 fn reveal_targets(app: &EffectcraftApp) -> Vec<u64> {
     if app.session.state.selected_layers.is_empty() {
-        app.session.active_comp().map(|c| c.layers.iter().map(|l| l.id.0).collect()).unwrap_or_default()
+        crate::panels::timeline::shown_comp_id(app)
+            .and_then(|c| app.session.project.comp(c))
+            .map(|c| c.layers.iter().map(|l| l.id.0).collect())
+            .unwrap_or_default()
     } else {
         app.session.state.selected_layers.iter().map(|l| l.0).collect()
     }
@@ -216,6 +219,40 @@ fn agent_settings(app: &mut EffectcraftApp, params: &Value) -> Result<Value, Str
 /// until the user answers, `{"dialog": …}`).
 pub fn waits_on_dialog(result: &Value) -> bool {
     result.get("dialog").is_some()
+}
+
+/// Runs `id` aimed at the comp the Timeline shows when it is locked to a comp that is not active:
+/// that comp is active for the command and named in `params`, and the comp the rest of the window
+/// follows is selected again afterward, unless the command switched comps (as `comp.open` does).
+pub(crate) fn invoke_shown(
+    app: &mut EffectcraftApp,
+    ctx: &egui::Context,
+    id: &str,
+    mut params: Value,
+    shown: Option<effectcraft_engine::project::ItemId>,
+) -> Result<Value, String> {
+    let Some(shown) = shown else { return invoke(app, ctx, id, params) };
+    let real = app.session.active_comp_id();
+    let switched = real != Some(shown);
+    if switched {
+        app.session.activate_comp(shown);
+    }
+    // A command that already names its target (`comp.open`, a proxy comp) keeps it.
+    if effectcraft_engine::find_command(id).is_some() {
+        if let Some(p) = params.as_object_mut() {
+            p.entry("comp").or_insert_with(|| json!(shown.0));
+        } else if params.is_null() {
+            params = json!({"comp": shown.0});
+        }
+    }
+    let out = invoke(app, ctx, id, params);
+    if switched && app.session.active_comp_id() == Some(shown) {
+        match real {
+            Some(c) => app.session.activate_comp(c),
+            None => app.session.activate_comp_none(),
+        }
+    }
+    out
 }
 
 /// Execute a UI or engine command by id.
